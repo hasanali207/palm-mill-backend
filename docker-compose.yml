@@ -1,0 +1,9 @@
+services:
+  backend:
+    build: .
+    container_name: logistics-backend
+    restart: always
+    ports:
+      - "5003:5003"
+    env_file:
+      - .env

@@ -1,0 +1,533 @@
+// =====================================================================
+//  PALM OIL MILL — full schema (standalone server)
+//  Login / auth / users / audit come from the Gilbrice server as they are.
+//  Block-factory tables (Client, Order, BlockType, Quote, Website …) removed.
+//
+//  npx prisma migrate dev --name init
+//  SEED_ADMIN_EMAIL=… SEED_ADMIN_PASSWORD=… npx ts-node prisma/seed.ts
+// =====================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------- login / users (same as Gilbrice) ----------------
+model User {
+  id              String   @id @default(cuid())
+  name            String
+  email           String   @unique
+  password        String
+  phone           String?
+  role            UserRole @default(VIEWER)
+  preferredLocale Locale   @default(FR)
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  refreshTokens      RefreshToken[]
+  auditLogs          AuditLog[]
+
+  // palm oil mill
+  farmersCreated     Farmer[]          @relation("FarmerCreatedBy")
+  palmIntakes        PalmIntake[]      @relation("IntakeRecordedBy")
+  millBatches        MillBatch[]       @relation("MillBatchManager")
+  millBatchApprovals MillBatch[]       @relation("MillBatchApprover")
+  millStageLogs      MillStageLog[]    @relation("StageRecordedBy")
+  kernelRecords      KernelRecord[]    @relation("KernelRecordedBy")
+  machineEvents      MachineEvent[]    @relation("MachineEventBy")
+  millPhotos         MillPhoto[]       @relation("MillPhotoBy")
+  millDailyNotes     MillDailyNote[]   @relation("MillNoteBy")
+  priceRules         PriceRule[]       @relation("PriceRuleBy")
+  supplierPayments   SupplierPayment[] @relation("SupplierPaymentBy")
+  supplierApprovals  SupplierPayment[] @relation("SupplierPaymentApprover")
+}
+
+// Login sessions / devices. Only a SHA-256 hash of the refresh token is stored.
+model RefreshToken {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String   @unique
+  ipAddress  String?
+  userAgent  String?
+  deviceInfo String?
+  isRevoked  Boolean  @default(false)
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  @@index([userId, isRevoked, expiresAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  action    String
+  entity    String
+  entityId  String
+  oldData   Json?
+  newData   Json?
+  reason    String?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId, createdAt])
+  @@index([userId, createdAt])
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  PRODUCTION_SUPERVISOR
+  RECEPTION_CLERK // weighbridge / reception
+  MACHINE_OPERATOR // stage logs + machine status
+  QUALITY_OFFICER // grading
+  CASHIER
+  ACCOUNTANT
+  VIEWER // read-only manager
+}
+
+enum Locale {
+  EN
+  FR
+}
+
+// ---------------- suppliers (farmers / plantations) ----------------
+model Farmer {
+  id                  String            @id @default(cuid())
+  farmerNumber        String            @unique // FAR-00000001
+  name                String
+  phone               String // +2376XXXXXXXX
+  whatsapp            String?
+  village             String?
+  language            Locale            @default(FR) // receipts in his language
+  paymentMethod       PayMethod         @default(CASH)
+  mobileMoneyProvider String? // MTN, ORANGE
+  mobileMoneyNumber   String?
+  bankAccount         String?
+  priceAgreement      String? // free text: what was agreed with him
+  notes               String?
+  isActive            Boolean           @default(true)
+  createdById         String
+  createdBy           User              @relation("FarmerCreatedBy", fields: [createdById], references: [id])
+  intakes             PalmIntake[]
+  payments            SupplierPayment[]
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+
+  @@index([name])
+  @@index([phone])
+}
+
+// ---------------- 8 storage areas / reception bays ----------------
+model StorageArea {
+  id         String       @id @default(cuid())
+  code       String       @unique // S1 ... S8
+  name       String
+  capacityKg Decimal?     @db.Decimal(14, 2)
+  isActive   Boolean      @default(true)
+  intakes    PalmIntake[]
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+}
+
+// ---------------- fruit grades (set by the mill) ----------------
+model FfbGrade {
+  id         String       @id @default(cuid())
+  code       String       @unique // A, B, C, REJECT …
+  nameEn     String
+  nameFr     String
+  sortOrder  Int          @default(0)
+  isActive   Boolean      @default(true)
+  intakes    PalmIntake[]
+  priceRules PriceRule[]
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+}
+
+// ---------------- price per kg, with start date ----------------
+// gradeId null = price for every grade without its own rule
+model PriceRule {
+  id            String       @id @default(cuid())
+  gradeId       String?
+  grade         FfbGrade?    @relation(fields: [gradeId], references: [id])
+  pricePerKg    Decimal      @db.Decimal(14, 2) // FCFA
+  effectiveFrom DateTime
+  effectiveTo   DateTime? // null = still in force
+  note          String?
+  isActive      Boolean      @default(true)
+  createdById   String
+  createdBy     User         @relation("PriceRuleBy", fields: [createdById], references: [id])
+  intakes       PalmIntake[]
+  createdAt     DateTime     @default(now())
+
+  @@index([gradeId, effectiveFrom])
+}
+
+// ---------------- reception / weighbridge ticket ----------------
+model PalmIntake {
+  id            String         @id @default(cuid())
+  intakeNumber  String         @unique // ticket: INT-00000001
+  farmerId      String
+  farmer        Farmer         @relation(fields: [farmerId], references: [id])
+  storageAreaId String? // null when everything was rejected
+  storageArea   StorageArea?   @relation(fields: [storageAreaId], references: [id])
+  receivedAt    DateTime       @default(now())
+  vehicleNumber String?
+  driverName    String?
+
+  // weights — originals are never erased; edits go to the audit log with a reason
+  grossKg       Decimal        @db.Decimal(14, 2)
+  tareKg        Decimal        @default(0) @db.Decimal(14, 2)
+  netKg         Decimal        @db.Decimal(14, 2) // gross − tare
+  rejectedKg    Decimal        @default(0) @db.Decimal(14, 2)
+  rejectReason  String?
+  acceptedKg    Decimal        @db.Decimal(14, 2) // net − rejected
+  remainingKg   Decimal        @db.Decimal(14, 2) // accepted, still waiting in storage
+  manualWeight  Boolean        @default(true) // false = read from the scale (later)
+  decision      IntakeDecision @default(ACCEPTED)
+
+  gradeId       String?
+  grade         FfbGrade?      @relation(fields: [gradeId], references: [id])
+
+  // money (FCFA) — price copied at the time of the ticket
+  priceRuleId   String?
+  priceRule     PriceRule?     @relation(fields: [priceRuleId], references: [id])
+  unitPrice     Decimal?       @db.Decimal(14, 2)
+  amountDue     Decimal        @default(0) @db.Decimal(14, 2)
+
+  bags          Int?
+  notes         String?
+  status        IntakeStatus   @default(STORED)
+  recordedById  String
+  recordedBy    User           @relation("IntakeRecordedBy", fields: [recordedById], references: [id])
+  batchLinks    MillBatchIntake[]
+  payments      SupplierPayment[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@index([farmerId, receivedAt])
+  @@index([storageAreaId, status])
+  @@index([receivedAt])
+}
+
+// ---------------- supplier money: payments, advances, deductions ----------------
+// balance due to a farmer = Σ amountDue of his tickets − Σ APPROVED rows here
+model SupplierPayment {
+  id            String              @id @default(cuid())
+  paymentNumber String              @unique // PAY-00000001
+  farmerId      String
+  farmer        Farmer              @relation(fields: [farmerId], references: [id])
+  type          SupplierPaymentType
+  method        PayMethod           @default(CASH)
+  amount        Decimal             @db.Decimal(14, 2) // FCFA, always positive
+  reference     String? // mobile money transaction id, cheque no.
+  note          String?
+  paidAt        DateTime            @default(now())
+  status        SupplierPaymentStatus       @default(APPROVED)
+  intakeId      String?
+  intake        PalmIntake?         @relation(fields: [intakeId], references: [id])
+  recordedById  String
+  recordedBy    User                @relation("SupplierPaymentBy", fields: [recordedById], references: [id])
+  approvedById  String?
+  approvedBy    User?               @relation("SupplierPaymentApprover", fields: [approvedById], references: [id])
+  approvedAt    DateTime?
+  voidReason    String?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  @@index([farmerId, paidAt])
+  @@index([status])
+}
+
+// ---------------- process stages — set by the mill, not hard-coded ----------------
+// readingFields example:
+// [{"key":"tempC","labelEn":"Temperature","labelFr":"Température","unit":"°C","type":"number","min":0,"max":200}]
+// min/max only FLAG a value as unusual; nothing is blocked.
+model ProcessStage {
+  id            String         @id @default(cuid())
+  code          String         @unique // STERILIZATION, PRESSING, CLARIFICATION_1 …
+  nameEn        String
+  nameFr        String
+  line          StageLine      @default(MAIN) // MAIN oil line or KERNEL branch
+  sortOrder     Int            @default(0)
+  defaultUnit   MillUnit       @default(KG)
+  isRequired    Boolean        @default(true) // batch shows "missing" if never recorded
+  isActive      Boolean        @default(true)
+  readingFields Json           @default("[]")
+  logs          MillStageLog[]
+  currentIn     MillBatch[]    @relation("BatchCurrentStage")
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+}
+
+// ---------------- one processing run ----------------
+model MillBatch {
+  id                  String          @id @default(cuid())
+  batchNumber         String          @unique // MB-00000001
+  startedAt           DateTime        @default(now())
+  shift               String? // DAY / NIGHT / A / B — free
+  completedAt         DateTime?
+  currentStageId      String?
+  currentStage        ProcessStage?   @relation("BatchCurrentStage", fields: [currentStageId], references: [id])
+  status              MillBatchStatus @default(IN_PROGRESS)
+  inputKg             Decimal         @default(0) @db.Decimal(14, 2) // accepted FFB put in
+
+  // results — measured, never assumed
+  cpoKg               Decimal?        @db.Decimal(14, 2) // crude palm oil, weighed
+  oilLitres           Decimal?        @db.Decimal(14, 2)
+  packagedUnits       Int?
+  packageSizeL        Decimal?        @db.Decimal(10, 2)
+  oerPercent          Decimal?        @db.Decimal(7, 3) // cpoKg ÷ inputKg × 100
+  outputKg            Decimal?        @db.Decimal(14, 2) // all outputs incl. WIP
+  varianceKg          Decimal?        @db.Decimal(14, 2) // input − outputs
+  variancePct         Decimal?        @db.Decimal(7, 3)
+  varianceReason      String?
+  missingStagesReason String?
+  approvedById        String?
+  approvedBy          User?           @relation("MillBatchApprover", fields: [approvedById], references: [id])
+  approvedAt          DateTime?
+
+  notes               String?
+  managerId           String
+  manager             User            @relation("MillBatchManager", fields: [managerId], references: [id])
+  intakes             MillBatchIntake[]
+  stages              MillStageLog[]
+  outputs             BatchOutput[]
+  kernelRecords       KernelRecord[]
+  machineEvents       MachineEvent[]
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  @@index([status, startedAt])
+}
+
+model MillBatchIntake {
+  id         String     @id @default(cuid())
+  batchId    String
+  batch      MillBatch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  intakeId   String
+  intake     PalmIntake @relation(fields: [intakeId], references: [id])
+  quantityKg Decimal    @db.Decimal(14, 2)
+
+  @@unique([batchId, intakeId])
+}
+
+// measured outputs of a batch (mass balance)
+model BatchOutput {
+  id         String     @id @default(cuid())
+  batchId    String
+  batch      MillBatch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  type       OutputType
+  quantityKg Decimal    @db.Decimal(14, 2)
+  note       String?
+
+  @@index([batchId])
+}
+
+model MillStageLog {
+  id           String       @id @default(cuid())
+  batchId      String
+  batch        MillBatch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  stageId      String
+  stage        ProcessStage @relation(fields: [stageId], references: [id])
+  machineId    String?
+  machine      Machine?     @relation(fields: [machineId], references: [id])
+  startedAt    DateTime     @default(now())
+  endedAt      DateTime?
+  quantityIn   Decimal?     @db.Decimal(14, 2)
+  quantityOut  Decimal?     @db.Decimal(14, 2)
+  unit         MillUnit     @default(KG)
+  readings     Json? // { "tempC": 135, "pressureBar": 2.8 }
+  outOfRange   Json? // ["tempC"] — keys outside the stage's min/max
+  notes        String?
+  recordedById String
+  recordedBy   User         @relation("StageRecordedBy", fields: [recordedById], references: [id])
+  createdAt    DateTime     @default(now())
+
+  @@index([batchId, stageId])
+  @@index([startedAt])
+}
+
+// ---------------- palm kernel branch ----------------
+model KernelRecord {
+  id           String     @id @default(cuid())
+  recordDate   DateTime   @default(now())
+  batchId      String?
+  batch        MillBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  nutInputKg   Decimal?   @db.Decimal(14, 2) // nuts put in (for kernel recovery rate)
+  kernelKg     Decimal    @db.Decimal(14, 2) // kernels recovered
+  shellKg      Decimal?   @db.Decimal(14, 2)
+  crackedKg    Decimal?   @db.Decimal(14, 2)
+  kernelOilL   Decimal?   @db.Decimal(14, 2)
+  bagsPacked   Int?
+  notes        String?
+  recordedById String
+  recordedBy   User       @relation("KernelRecordedBy", fields: [recordedById], references: [id])
+  createdAt    DateTime   @default(now())
+
+  @@index([recordDate])
+}
+
+// ---------------- machines: uptime / downtime ----------------
+model Machine {
+  id            String         @id @default(cuid())
+  code          String         @unique
+  name          String
+  capacityPerHr Decimal?       @db.Decimal(14, 2)
+  capacityUnit  MillUnit       @default(KG)
+  isActive      Boolean        @default(true)
+  events        MachineEvent[]
+  stageLogs     MillStageLog[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+}
+
+model MachineEvent {
+  id           String           @id @default(cuid())
+  machineId    String
+  machine      Machine          @relation(fields: [machineId], references: [id])
+  type         MachineEventType
+  startedAt    DateTime
+  endedAt      DateTime?
+  outputQty    Decimal?         @db.Decimal(14, 2)
+  outputUnit   MillUnit?
+  reason       String?
+  batchId      String?
+  batch        MillBatch?       @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  recordedById String
+  recordedBy   User             @relation("MachineEventBy", fields: [recordedById], references: [id])
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  @@index([machineId, startedAt])
+  @@index([startedAt])
+}
+
+// ---------------- pictures for everything ----------------
+model MillPhoto {
+  id           String          @id @default(cuid())
+  entityType   MillPhotoEntity
+  entityId     String?
+  stageId      String? // BATCH pictures: which ProcessStage
+  caption      String?
+  url          String
+  storageKey   String?
+  mimeType     String
+  size         Int
+  width        Int?
+  height       Int?
+  takenAt      DateTime        @default(now())
+  uploadedById String
+  uploadedBy   User            @relation("MillPhotoBy", fields: [uploadedById], references: [id])
+  createdAt    DateTime        @default(now())
+
+  @@index([entityType, entityId])
+  @@index([takenAt])
+}
+
+model MillDailyNote {
+  id          String   @id @default(cuid())
+  day         String   @unique
+  summary     String?
+  problems    String?
+  updatedById String
+  updatedBy   User     @relation("MillNoteBy", fields: [updatedById], references: [id])
+  updatedAt   DateTime @updatedAt
+}
+
+// ---------------- settings the owner can change ----------------
+// keys: currency, massBalanceTolerancePct, maxGrossKg, deductionNeedsApproval
+model MillSetting {
+  key         String   @id
+  value       Json
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+}
+
+model MillSequence {
+  id        String   @id
+  lastValue Int      @default(0)
+  updatedAt DateTime @updatedAt
+}
+
+enum IntakeStatus {
+  STORED
+  PARTLY_USED
+  USED
+}
+
+enum IntakeDecision {
+  ACCEPTED
+  PARTLY_REJECTED
+  REJECTED
+}
+
+enum MillBatchStatus {
+  IN_PROGRESS
+  AWAITING_APPROVAL // variance above tolerance or missing stages
+  COMPLETED
+  CANCELLED
+}
+
+enum StageLine {
+  MAIN
+  KERNEL
+}
+
+enum OutputType {
+  CPO
+  KERNEL
+  SHELL
+  FIBER
+  EFB // empty fruit bunches
+  SLUDGE
+  WATER
+  WASTE
+  WIP // still in process at closing
+  OTHER
+}
+
+enum MillUnit {
+  KG
+  LITRE
+  BAG
+  UNIT
+}
+
+enum MachineEventType {
+  RUNNING
+  DOWN
+}
+
+enum PayMethod {
+  CASH
+  MOBILE_MONEY
+  BANK
+}
+
+enum SupplierPaymentType {
+  PAYMENT // money paid for deliveries
+  ADVANCE // money given before deliveries
+  DEDUCTION // documented deduction (needs approval)
+}
+
+enum SupplierPaymentStatus {
+  PENDING
+  APPROVED
+  VOID
+}
+
+enum MillPhotoEntity {
+  FARMER
+  INTAKE
+  STORAGE
+  BATCH
+  KERNEL
+  MACHINE
+  DAILY
+}

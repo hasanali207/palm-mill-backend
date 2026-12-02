@@ -1,0 +1,1 @@
+Production scheduling endpoint is a planned follow-up; current implemented endpoints cover batch creation/list and curing/quality approval.

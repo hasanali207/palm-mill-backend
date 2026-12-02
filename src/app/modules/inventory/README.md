@@ -1,0 +1,1 @@
+Inventory reservation/allocation service must be completed and concurrency-tested before live deliveries.
